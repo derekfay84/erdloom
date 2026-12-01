@@ -560,6 +560,7 @@ button.primary:hover { background: #256FD6; border-color: #256FD6; }
         <section class="imp-input">
           <p class="imp-help">Paste rows or choose a CSV file with these six columns. The header row is optional if the columns are in this order.</p>
           <code class="imp-cols">database_name, schema_name, table_name, column_name, data_type, is_primary_key</code>
+          <p class="imp-help">With a header row you can add <code>is_nullable</code>, <code>is_unique</code> and, for foreign keys, <code>referenced_schema</code>, <code>referenced_table</code>, <code>referenced_column</code> (and <code>constraint_name</code> for keys of several columns).</p>
           <div class="imp-actions">
             <button id="imp-file-btn">Choose CSV file…</button>
             <button id="imp-example">Use example rows</button>
@@ -1039,7 +1040,7 @@ button.primary:hover { background: #256FD6; border-color: #256FD6; }
         tables.push({ parts: this.dottedName('a table name'), line: t.line, col: t.col });
         this.endOfLine();
       }
-      return { name, settings, tables, note, line: kw.line, col: kw.col };
+      return { name, settings, tables, note, line: kw.line, col: kw.col, endLine: this.t[this.p - 1].line };
     }
 
     parseStickyNote() {
@@ -1303,7 +1304,8 @@ button.primary:hover { background: #256FD6; border-color: #256FD6; }
       for (const s of g.settings) settings[s.key] = valueText(s.value);
       return {
         name: g.name, note: g.note || settings.note || null, color: settings.color || null,
-        tables: g.tables.map((x) => resolveTable(x.parts, x).key), line: g.line,
+        tables: g.tables.map((x) => resolveTable(x.parts, x).key), line: g.line, endLine: g.endLine,
+        entryLines: g.tables.map((x) => x.line),
       };
     });
 
@@ -2679,8 +2681,13 @@ TableGroup catalog [color: #B5562B] {
 /*
  * Information-schema importer: turns rows of
  *   database_name, schema_name, table_name, column_name, data_type, is_primary_key
- * (CSV, TSV or other delimited text) into DBML. No other information is used, so
- * no relationships are created here; js/suggest.js can propose them afterwards.
+ * (CSV, TSV or other delimited text) into DBML. With a header row, these optional
+ * columns are read too:
+ *   is_nullable, is_unique                                 -> not null, unique
+ *   referenced_schema, referenced_table, referenced_column -> foreign keys
+ *   constraint_name                                        -> joins the rows of a composite foreign key
+ * Without foreign-key columns no relationships are created here; js/suggest.js
+ * can propose them afterwards.
  * Works in the browser (window.DBMLImport) and in Node (module.exports).
  */
 (function (root, factory) {
@@ -2691,6 +2698,21 @@ TableGroup catalog [color: #B5562B] {
   'use strict';
 
   const FIELDS = ['database_name', 'schema_name', 'table_name', 'column_name', 'data_type', 'is_primary_key'];
+  const OPTIONAL = ['is_nullable', 'is_unique', 'referenced_schema', 'referenced_table', 'referenced_column', 'constraint_name'];
+  // Other names the same columns go by in information_schema queries and database tools.
+  const ALIASES = {
+    database_name: ['table_catalog', 'database', 'catalog_name'],
+    schema_name: ['table_schema', 'schema'],
+    table_name: ['table'],
+    column_name: ['column'],
+    is_primary_key: ['primary_key', 'is_pk', 'pk'],
+    is_nullable: ['nullable'],
+    is_unique: ['unique'],
+    referenced_schema: ['referenced_table_schema', 'foreign_table_schema', 'foreign_schema', 'ref_schema'],
+    referenced_table: ['referenced_table_name', 'foreign_table_name', 'foreign_table', 'ref_table'],
+    referenced_column: ['referenced_column_name', 'foreign_column_name', 'foreign_column', 'ref_column'],
+    constraint_name: ['fk_name', 'foreign_key_name', 'fk_constraint_name'],
+  };
   const TRUE_RE = /^(true|t|yes|y|1|pri|primary|primary key|pk|x)$/i;
   const FALSE_RE = /^(false|f|no|n|0|-|null)?$/i;
 
@@ -2749,22 +2771,32 @@ TableGroup catalog [color: #B5562B] {
 
     let index = null, body = raw;
     const header = raw[0].cells.map(normHeader);
-    if (FIELDS.some((f) => header.includes(f))) {
-      const missing = FIELDS.filter((f) => !header.includes(f));
+    const find = (f) => [f, ...(ALIASES[f] || [])].map((n) => header.indexOf(n)).find((i) => i >= 0) ?? -1;
+    if (FIELDS.some((f) => find(f) >= 0)) {
+      const missing = FIELDS.filter((f) => find(f) < 0);
       if (missing.length) {
         errors.push(`The header row is missing ${missing.join(', ')}.`);
         return { rows: [], errors, warnings };
       }
-      index = Object.fromEntries(FIELDS.map((f) => [f, header.indexOf(f)]));
+      index = Object.fromEntries([...FIELDS, ...OPTIONAL].map((f) => [f, find(f)]).filter(([, i]) => i >= 0));
       body = raw.slice(1);
+      if ((index.referenced_table >= 0) !== (index.referenced_column >= 0)) {
+        warnings.push('Foreign keys need both referenced_table and referenced_column, so none were read.');
+        delete index.referenced_table; delete index.referenced_column;
+      }
     } else {
       index = Object.fromEntries(FIELDS.map((f, i) => [f, i]));
       warnings.push('No header row found, so the columns are read in the order database_name, schema_name, table_name, column_name, data_type, is_primary_key.');
     }
 
+    const flag = (v, name, r) => {
+      if (TRUE_RE.test(v)) return true;
+      if (!FALSE_RE.test(v)) warnings.push(`Line ${r.line}: ${name} “${v}” not recognised, treated as false.`);
+      return false;
+    };
     const rows = [];
     for (const r of body) {
-      const get = (f) => (r.cells[index[f]] ?? '').trim();
+      const get = (f) => (index[f] === undefined ? '' : (r.cells[index[f]] ?? '').trim());
       const row = Object.fromEntries(FIELDS.map((f) => [f, get(f)]));
       if (r.cells.length < 4) { warnings.push(`Line ${r.line}: skipped — expected 6 values, found ${r.cells.length}.`); continue; }
       if (!row.table_name || !row.column_name) { warnings.push(`Line ${r.line}: skipped — table_name and column_name are required.`); continue; }
@@ -2773,6 +2805,13 @@ TableGroup catalog [color: #B5562B] {
       else if (FALSE_RE.test(pk)) row.is_primary_key = false;
       else { warnings.push(`Line ${r.line}: is_primary_key “${pk}” not recognised, treated as false.`); row.is_primary_key = false; }
       if (!row.data_type) { warnings.push(`Line ${r.line}: ${row.table_name}.${row.column_name} has no data_type, so it is set to “unknown”.`); row.data_type = 'unknown'; }
+      // Optional columns: left undefined when the input doesn't have them.
+      if (index.is_nullable !== undefined && get('is_nullable')) row.nullable = flag(get('is_nullable'), 'is_nullable', r);
+      if (index.is_unique !== undefined) row.unique = flag(get('is_unique'), 'is_unique', r);
+      if (index.referenced_table !== undefined && get('referenced_table')) {
+        if (!get('referenced_column')) warnings.push(`Line ${r.line}: ${row.table_name}.${row.column_name} names referenced_table but no referenced_column, so its foreign key is skipped.`);
+        else row.ref = { schema: get('referenced_schema'), table: get('referenced_table'), column: get('referenced_column'), constraint: get('constraint_name') };
+      }
       row.line = r.line;
       rows.push(row);
     }
@@ -2798,22 +2837,64 @@ TableGroup catalog [color: #B5562B] {
     for (const r of rows) {
       const schema = multiDb ? [r.database_name, r.schema_name].filter(Boolean).join('.') : r.schema_name;
       const key = `${schema}\u0000${r.table_name}`;
-      if (!tables.has(key)) tables.set(key, { schema, db: r.database_name, name: r.table_name, columns: [], seen: new Set() });
+      if (!tables.has(key)) tables.set(key, { schema, rawSchema: r.schema_name, db: r.database_name, name: r.table_name, columns: [], seen: new Set() });
       const t = tables.get(key);
       if (t.seen.has(r.column_name)) {
         warnings.push(`Line ${r.line}: duplicate column ${r.table_name}.${r.column_name} skipped.`);
         continue;
       }
       t.seen.add(r.column_name);
-      t.columns.push({ name: r.column_name, type: r.data_type, pk: r.is_primary_key });
+      t.columns.push({ name: r.column_name, type: r.data_type, pk: r.is_primary_key, nullable: r.nullable, unique: r.unique, ref: r.ref, line: r.line });
     }
     if (multiDb) warnings.push(`Rows come from ${databases.length} databases, so each table is qualified as “database.schema”.`);
 
     const tableRef = (t) => (t.schema ? `${ident(t.schema)}.${ident(t.name)}` : ident(t.name));
+    const sole = (t, c) => c.pk && t.columns.filter((x) => x.pk).length === 1;
+
+    // Foreign keys: rows that share a constraint_name form one (composite) key;
+    // a referenced_schema left empty means the referencing table's own schema.
+    const fks = new Map();   // "table key|constraint" -> { from, cols: [{ col, target }] }
+    let fkInput = false;
+    for (const [key, t] of tables) {
+      for (const c of t.columns) {
+        if (!c.ref) continue;
+        fkInput = true;
+        const refSchema = c.ref.schema || t.rawSchema;
+        const schema = multiDb ? [t.db, refSchema].filter(Boolean).join('.') : refSchema;
+        const target = tables.get(`${schema}\u0000${c.ref.table}`);
+        const name = `${t.name}.${c.name}`;
+        if (!target) { warnings.push(`Line ${c.line}: ${name} references ${[c.ref.schema, c.ref.table].filter(Boolean).join('.')}, which isn't in the input, so that foreign key is skipped.`); continue; }
+        if (!target.seen.has(c.ref.column)) { warnings.push(`Line ${c.line}: ${name} references ${target.name}.${c.ref.column}, which isn't in the input, so that foreign key is skipped.`); continue; }
+        const id = c.ref.constraint ? `${key}|${c.ref.constraint}` : `${key}|${c.name}`;
+        if (!fks.has(id)) fks.set(id, { from: t, cols: [] });
+        fks.get(id).cols.push({ col: c, target, column: c.ref.column });
+      }
+    }
+    const inline = new Map();   // column -> "ref: > ..." for single-column keys
+    const composite = [];
+    for (const fk of fks.values()) {
+      const targets = new Set(fk.cols.map((x) => x.target));
+      if (targets.size > 1) {
+        warnings.push(`Line ${fk.cols[0].col.line}: the rows of one foreign key on ${fk.from.name} point at different tables, so it is skipped.`);
+        continue;
+      }
+      const target = fk.cols[0].target;
+      if (fk.cols.length === 1) {
+        const { col, column } = fk.cols[0];
+        const op = sole(fk.from, col) || col.unique ? '-' : '>';
+        inline.set(col, `ref: ${op} ${tableRef(target)}.${ident(column)}`);
+      } else {
+        const list = (xs) => `(${xs.map(ident).join(', ')})`;
+        composite.push(`Ref: ${tableRef(fk.from)}.${list(fk.cols.map((x) => x.col.name))} > ${tableRef(target)}.${list(fk.cols.map((x) => x.column))}`);
+      }
+    }
+    const refCount = inline.size + composite.length;
+
     const out = [];
     const today = opts.date || new Date().toISOString().slice(0, 10);
     out.push(`// Imported from information schema on ${today}.`);
-    out.push('// This input has no foreign-key information, so no relationships are defined here.');
+    if (!fkInput) out.push('// This input has no foreign-key information, so no relationships are defined here.');
+    else out.push(`// ${refCount} foreign key${refCount === 1 ? '' : 's'} come${refCount === 1 ? 's' : ''} from the referenced_table and referenced_column values.`);
     out.push('');
     if (!multiDb && databases[0]) {
       out.push(`Project ${ident(databases[0])} {`);
@@ -2828,7 +2909,12 @@ TableGroup catalog [color: #B5562B] {
       out.push(`Table ${tableRef(t)} {`);
       for (const c of t.columns) {
         columns++;
-        out.push(`  ${ident(c.name)} ${typeText(c.type)}${pks.length === 1 && c.pk ? ' [pk]' : ''}`);
+        const settings = [];
+        if (pks.length === 1 && c.pk) settings.push('pk');
+        else if (c.nullable === false) settings.push('not null');
+        if (c.unique && !(pks.length === 1 && c.pk)) settings.push('unique');
+        if (inline.has(c)) settings.push(inline.get(c));
+        out.push(`  ${ident(c.name)} ${typeText(c.type)}${settings.length ? ` [${settings.join(', ')}]` : ''}`);
       }
       if (pks.length > 1) {
         out.push('');
@@ -2837,6 +2923,10 @@ TableGroup catalog [color: #B5562B] {
         out.push('  }');
       }
       out.push('}');
+      out.push('');
+    }
+    if (composite.length) {
+      out.push(...composite);
       out.push('');
     }
 
@@ -2852,7 +2942,7 @@ TableGroup catalog [color: #B5562B] {
 
     return {
       dbml: out.join('\n').replace(/\n+$/, '\n'),
-      stats: { databases: databases.filter(Boolean).length, schemas: schemas.length, tables: tables.size, columns },
+      stats: { databases: databases.filter(Boolean).length, schemas: schemas.length, tables: tables.size, columns, refs: refCount },
       warnings,
     };
   }
@@ -2864,7 +2954,7 @@ TableGroup catalog [color: #B5562B] {
     return { dbml: res.dbml, stats: res.stats, errors: [], warnings: read.warnings.concat(res.warnings) };
   }
 
-  return { convert, readRows, toDbml, parseDelimited, detectDelimiter, FIELDS };
+  return { convert, readRows, toDbml, parseDelimited, detectDelimiter, FIELDS, OPTIONAL };
 });
 </script>
   <script>
@@ -2915,14 +3005,52 @@ TableGroup catalog [color: #B5562B] {
 
   // Prefixes some teams put on every table name; they say nothing about the table.
   const NOISE_PREFIX = new Set(['tbl', 'tb', 't', 'dim', 'fact', 'fct', 'stg', 'raw', 'src', 'ref', 'lkp', 'lu']);
+  // ...and suffixes that do the same: customer_master, product_lkp.
+  const NOISE_SUFFIX = new Set(['tbl', 'table', 'master', 'mst', 'lkp', 'lookup']);
   const tableWords = (name) => {
     const ws = words(name);
     while (ws.length > 1 && NOISE_PREFIX.has(ws[0])) ws.shift();
+    while (ws.length > 1 && NOISE_SUFFIX.has(ws[ws.length - 1])) ws.pop();
     return ws;
   };
 
-  // Words that mark a column as pointing at something: customer_id, fk_customer, customer_fk.
-  const KEY_WORDS = new Set(['id', 'fk', 'key', 'uuid', 'guid', 'ref', 'code', 'no', 'num', 'number']);
+  // Words that mark a column as pointing at something: customer_id, fk_customer, customer_fk,
+  // and warehouse surrogate keys such as customer_sk.
+  const KEY_WORDS = new Set(['id', 'fk', 'key', 'uuid', 'guid', 'ref', 'code', 'cd', 'no', 'num', 'nbr', 'number', 'sk']);
+
+  // Columns that name a person by their role: created_by, approved_by, owner_id, assignee_id.
+  const PERSON_ROLES = new Set(['owner', 'assignee', 'author', 'creator', 'approver', 'reviewer', 'requester', 'requestor',
+    'reporter', 'manager', 'mgr', 'supervisor', 'lead', 'rep', 'salesperson', 'agent', 'interviewer', 'recruiter',
+    'editor', 'sender', 'recipient', 'operator', 'handler', 'host', 'organizer', 'organiser', 'moderator', 'admin', 'actor', 'modifier', 'updater']);
+  // "group_by" and friends are not people.
+  const NOT_PERSON_BY = new Set(['group', 'order', 'sort', 'partition', 'cluster', 'pivot']);
+  // Tables that hold people, best first.
+  const PERSON_TABLES = ['user', 'employee', 'person', 'staff', 'member', 'account_user', 'admin'];
+  // Abbreviations that aren't just the start or the consonants of the word.
+  const ABBREV = { txn: 'transaction', trx: 'transaction', xact: 'transaction', mgr: 'manager' };
+
+  // "cust" ~ "customer", "dept" ~ "department", "acct" ~ "account": the short word keeps the first
+  // letter and the rest of its letters in order, and is at least three letters long.
+  function isAbbrev(short, long) {
+    if (ABBREV[short] === long) return true;
+    if (short.length < 3 || short.length >= long.length - 1 || short[0] !== long[0]) return false;
+    let j = 0;
+    for (const ch of long) if (ch === short[j]) j++;
+    return j === short.length;
+  }
+  // Word lists that match, allowing abbreviations either way; the last word may be plural.
+  function abbrevMatch(a, b) {
+    if (a.length !== b.length) return false;
+    let abbreviated = false;
+    for (let i = 0; i < a.length; i++) {
+      const x = i === a.length - 1 ? singular(a[i]) : a[i];
+      const y = i === b.length - 1 ? singular(b[i]) : b[i];
+      if (x === y) continue;
+      if (isAbbrev(x, y) || isAbbrev(y, x) || isAbbrev(a[i], y) || isAbbrev(b[i], x)) { abbreviated = true; continue; }
+      return false;
+    }
+    return abbreviated;
+  }
   // Leading words that point a column back at its own table: parent_id, previous_version_id.
   const SELF_ROLES = new Set(['parent', 'root', 'previous', 'prev', 'next', 'original', 'predecessor', 'successor', 'replaced', 'superseded', 'merged', 'duplicate', 'master']);
 
@@ -2955,18 +3083,30 @@ TableGroup catalog [color: #B5562B] {
 
   // --------------------------------------------------------------- targets
   // The columns a reference can point at: a single-column primary key, unique
-  // columns, and a bare "id" when the table declares no primary key at all.
+  // columns, and when the table declares no primary key at all (common in data
+  // warehouses), a bare "id" or a key named after the table: customer_key in
+  // dim_customer, CustomerID in Customer.
   function keyColumns(t) {
     const pks = t.columns.filter((c) => c.pk);
     const out = [];
     if (pks.length === 1) out.push({ col: pks[0], declared: true });
     for (const c of t.columns) if (c.unique && !c.pk) out.push({ col: c, declared: true });
     if (!pks.length) {
-      const id = t.columns.find((c) => c.name.toLowerCase() === 'id');
-      if (id && !out.some((o) => o.col === id)) out.push({ col: id, declared: false });
+      const own = stemKey(tableWords(t.name));
+      const assumed = t.columns.filter((c) => {
+        const ws = words(c.name);
+        if (ws.join('_') === 'id' || ws.join('_') === 'key') return true;
+        return ws.length > 1 && KEY_WORDS.has(ws[ws.length - 1]) && stemKey(ws.slice(0, -1)) === own;
+      });
+      // A key named after its own table is good evidence; a bare "id" less so.
+      for (const c of assumed) if (!out.some((o) => o.col === c)) out.push({ col: c, declared: false, named: words(c.name).length > 1 });
     }
     return out;
   }
+  const isPersonTable = (t) => {
+    const ws = tableWords(t.name);
+    return PERSON_TABLES.includes(stemKey(ws)) || PERSON_TABLES.includes(singular(ws[ws.length - 1]));
+  };
 
   function tableIndex(model) {
     const full = new Map();     // stem of the whole name -> tables
@@ -2978,7 +3118,10 @@ TableGroup catalog [color: #B5562B] {
       if (t.alias) add(full, stemKey(words(t.alias)), t);
       for (let i = 1; i < ws.length; i++) add(tail, stemKey(ws.slice(i)), t);
     }
-    return { full, tail };
+    const list = model.tables.map((t) => ({ t, ws: tableWords(t.name) }));
+    // Tables whose name matches these words with an abbreviation: [cust] -> customers, [bank, account] -> BankAcct
+    const abbrev = (ws) => list.filter((x) => abbrevMatch(ws, x.ws)).map((x) => x.t);
+    return { full, tail, abbrev };
   }
 
   // ------------------------------------------------------------ relationships
@@ -2996,6 +3139,7 @@ TableGroup catalog [color: #B5562B] {
       });
     }
 
+    const personTables = model.tables.filter(isPersonTable);
     const found = new Map();   // "from|to" -> candidate
     let hits = 0;              // candidates offered so far, to tell whether a column matched
     function offer(t, c, target, key, base, reasons) {
@@ -3007,7 +3151,7 @@ TableGroup catalog [color: #B5562B] {
       let score = base + fit.adj;
       const why = reasons.slice();
       why.push(fit.why);
-      if (!key.declared) { score -= 0.15; why.push(`${target.key} declares no primary key, so “${key.col.name}” is assumed`); }
+      if (!key.declared) { score -= key.named ? 0.05 : 0.15; why.push(`${target.key} declares no primary key, so “${key.col.name}” is assumed`); }
       if ((t.schema || '') !== (target.schema || '')) { score -= 0.05; why.push('crosses schemas'); }
       const prev = found.get(id);
       if (prev && prev.score >= score) return;
@@ -3064,8 +3208,10 @@ TableGroup catalog [color: #B5562B] {
             const k = stemKey(part);
             const selfOk = role.length > 0;   // manager_employee_id, referred_by_customer_id
             const usable = (list) => (list || []).filter((x) => x !== t || selfOk);
-            // a match on the whole table name beats one on the end of a name
-            const pools = usable(idx.full.get(k)).length ? [[usable(idx.full.get(k)), 'full']] : [[usable(idx.tail.get(k)), 'tail']];
+            // a match on the whole table name beats one on the end of a name, which beats an abbreviation
+            const pools = usable(idx.full.get(k)).length ? [[usable(idx.full.get(k)), 'full']]
+              : usable(idx.tail.get(k)).length ? [[usable(idx.tail.get(k)), 'tail']]
+              : keyWs.length ? [[usable(idx.abbrev(part)), 'abbrev']] : [];   // abbreviations only with a key word: cust_id, not cust
             for (const [tables, kind] of pools) {
               let pool = tables;
               if (!pool.length) continue;
@@ -3083,6 +3229,8 @@ TableGroup catalog [color: #B5562B] {
                      || keys.find((x) => words(x.col.name).join('_') === [...part, ...keyWs].join('_'));
                   // customer_id -> customers.customer_number? no; but customer_id -> customers.pk when the key word is "id"
                   if (!key && keyWs[0] === 'id') key = keys.find((x) => x.col.pk && x.declared);
+                  // cust_key -> dim_customer.customer_key: a key the table is named after, ending in the same key word
+                  if (!key) key = keys.find((x) => !x.col.unique && words(x.col.name).length > 1 && words(x.col.name).pop() === keyWs[keyWs.length - 1]);
                 }
                 if (!key) continue;
                 const self = target === t;
@@ -3092,12 +3240,41 @@ TableGroup catalog [color: #B5562B] {
                 else if (role.length) { base = 0.72; why = `“${part.join('_')}” matches table ${target.key} (role: ${role.join('_')})`; }
                 else { base = 0.85; why = `“${c.name}” matches table ${target.key}`; }
                 if (kind === 'tail') { base -= 0.15; why += ` by the end of its name`; }
+                if (kind === 'abbrev') { base -= 0.15; why = why.replace('matches table', 'looks like an abbreviation of table'); }
                 if (pool.length > 1) { base -= 0.25; why += `; ${pool.length} tables could match`; }
                 offer(t, c, target, key, base, [why]);
               }
             }
             // longest match wins: don't also try "address" once "billing_address" matched
             if (hits > hitsBefore) break;
+          }
+        }
+
+        // 4. A person named by their role: created_by, approved_by, owner_id, sales_rep_key -> users / employees
+        if (hits === hitsBefore && personTables.length) {
+          let roleWs = ws;
+          const keyWs = KEY_WORDS.has(roleWs[roleWs.length - 1]) && roleWs.length > 1 ? [roleWs[roleWs.length - 1]] : [];
+          if (keyWs.length) roleWs = roleWs.slice(0, -1);
+          const by = roleWs.length > 1 && roleWs[roleWs.length - 1] === 'by' && !NOT_PERSON_BY.has(roleWs[roleWs.length - 2]);
+          const role = roleWs.find((w) => PERSON_ROLES.has(w));
+          if (by || role) {
+            // the best kind of person table, in the same schema if there is one there
+            const rank = (x) => { const ws2 = tableWords(x.name); const i = PERSON_TABLES.indexOf(singular(ws2[ws2.length - 1])); return i < 0 ? PERSON_TABLES.length : i; };
+            const best = Math.min(...personTables.map(rank));
+            let pool = personTables.filter((x) => rank(x) === best && (x !== t || role));
+            const same = pool.filter((x) => (x.schema || '') === (t.schema || ''));
+            if (same.length) pool = same;
+            for (const target of pool) {
+              const keys = keysOf.get(target.key);
+              let key = keys.find((x) => x.col.pk && x.declared);
+              if (!key && keyWs.length) key = keys.find((x) => !x.declared && words(x.col.name).pop() === keyWs[0]);
+              if (!key) key = keys.find((x) => !x.declared);
+              if (!key) continue;
+              let base = 0.72;
+              let why = by ? `“${c.name}” names the person who did it, so ${target.key}` : `“${role}” is a person's role, so ${target.key}`;
+              if (pool.length > 1) { base -= 0.25; why += `; ${pool.length} tables could match`; }
+              offer(t, c, target, key, base, [why]);
+            }
           }
         }
       }
@@ -3131,6 +3308,14 @@ TableGroup catalog [color: #B5562B] {
           reasons: f.reasons.concat(oneToOne ? [`${f.c.name} is ${sole ? 'the primary key' : 'unique'}, so one-to-one`] : []),
         });
       }
+    }
+    // References out of a junction table (order_items -> orders, products) say so: the table links them many-to-many.
+    const junctions = new Map(junctionTables(model, out).map((j) => [j.table, j]));
+    for (const r of out) {
+      const j = junctions.get(r.from.table);
+      if (!j || !j.columns.includes(r.from.column)) continue;
+      r.junction = true;
+      r.reasons.push(`${r.from.table} links ${j.links.join(' and ')} many-to-many`);
     }
     const order = new Map(model.tables.map((t, i) => [t.key, i]));
     out.sort((a, b) => b.confidence - a.confidence || order.get(a.from.table) - order.get(b.from.table) || a.from.column.localeCompare(b.from.column));
@@ -3204,24 +3389,20 @@ TableGroup catalog [color: #B5562B] {
   const quote = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   const ident = (s) => (IDENT.test(s) ? s : quote(s));
 
-  // extraRefs: suggested refs to treat as real (the ones the user has ticked).
-  function suggestGroups(model, extraRefs = [], opts = {}) {
-    const minSize = opts.minSize ?? 2;
-    const grouped = new Set(model.groups.flatMap((g) => g.tables));
-    const tables = model.tables.filter((t) => !grouped.has(t.key));
-    const skipped = model.tables.length - tables.length;
-    if (tables.length < 4) return { groups: [], skipped };
+  // Clusters some tables into groups. pairs: [tableKey, tableKey] for every relationship.
+  // Each group: { tables, reasons, name } (the name before it is made unique).
+  function cluster(model, tables, pairs, minSize) {
+    if (tables.length < 4) return [];
     const index = new Map(tables.map((t, i) => [t.key, i]));
+    const inner = pairs.filter(([a, b]) => a !== b && index.has(a) && index.has(b));
+    // How many tables each one is linked to: a table that half the schema points at
+    // (users, dates, countries) would otherwise pull everything into one group.
+    const nbrs = new Map(tables.map((t) => [t.key, new Set()]));
+    for (const [a, b] of inner) { nbrs.get(a).add(b); nbrs.get(b).add(a); }
     const edges = [];
-    const pairs = [];
-    for (const r of model.refs) pairs.push([r.endpoints[0].table, r.endpoints[1].table]);
-    for (const r of extraRefs) pairs.push([r.from.table, r.to.table]);
-    const refCount = new Map();
-    for (const [a, b] of pairs) {
-      if (a === b || !index.has(a) || !index.has(b)) continue;
-      edges.push([index.get(a), index.get(b), 1]);
-      const k = a < b ? `${a}|${b}` : `${b}|${a}`;
-      refCount.set(k, (refCount.get(k) || 0) + 1);
+    for (const [a, b] of inner) {
+      const w = Math.min(1, 3 / Math.sqrt(nbrs.get(a).size * nbrs.get(b).size));
+      edges.push([index.get(a), index.get(b), w]);
     }
     // Shared name prefixes (auth_users, auth_sessions) pull tables together a little.
     const prefixOf = new Map();
@@ -3238,17 +3419,16 @@ TableGroup catalog [color: #B5562B] {
       const w = 1.5 / (list.length - 1);
       for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) edges.push([index.get(list[i].key), index.get(list[j].key), w]);
     }
-    if (!edges.length) return { groups: [], skipped };
+    if (!edges.length) return [];
 
     const comm = louvain(tables.length, edges);
     const buckets = new Map();
     comm.forEach((c, i) => { if (!buckets.has(c)) buckets.set(c, []); buckets.get(c).push(tables[i]); });
     const communities = [...buckets.values()].filter((ts) => ts.length >= minSize);
-    if (communities.length < 2 && (communities[0] || []).length === tables.length) return { groups: [], skipped };
+    if (communities.length < 2 && (communities[0] || []).length === tables.length) return [];
 
-    const usedNames = new Set(model.groups.map((g) => g.name.toLowerCase()));
-    const groups = [];
-    for (const ts of communities) {
+    const order = new Map(model.tables.map((t, i) => [t.key, i]));
+    return communities.map((ts) => {
       const keys = new Set(ts.map((t) => t.key));
       let inside = 0, outside = 0;
       const degree = new Map(ts.map((t) => [t.key, 0]));
@@ -3264,27 +3444,99 @@ TableGroup catalog [color: #B5562B] {
       const [topPrefix, topCount] = [...counts].sort((a, b) => b[1] - a[1])[0] || [null, 0];
       const reasons = [];
       let name;
-      if (topPrefix && topCount >= Math.max(2, ts.length * 0.6)) {
+      // ...but not a prefix that is also another table's name ("order" for order_lines when orders is elsewhere)
+      const clash = topPrefix && model.tables.some((t) => !keys.has(t.key) && stemKey(tableWords(t.name)) === singular(topPrefix));
+      if (topPrefix && !clash && topCount >= Math.max(2, ts.length * 0.6)) {
         name = topPrefix;
         reasons.push(`${topCount} of ${ts.length} tables start with “${topPrefix}_”`);
       } else {
         const hub = ts.slice().sort((a, b) => degree.get(b.key) - degree.get(a.key) || a.key.localeCompare(b.key))[0];
-        name = hub.name;
+        // without a prefix that says nothing: DIM_CAMPAIGN -> CAMPAIGN
+        const ws = words(hub.name);
+        let drop = 0;
+        while (drop < ws.length - 1 && NOISE_PREFIX.has(ws[drop])) drop++;
+        name = drop ? hub.name.split(/[_\s-]+/).slice(drop).join('_') || hub.name : hub.name;
         if (topCount >= 2) reasons.push(`${topCount} tables start with “${topPrefix}_”`);
       }
       if (inside) reasons.unshift(`${inside} relationship${inside === 1 ? '' : 's'} inside the group, ${outside} to other tables`);
-      name = String(name).replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(\d)/, '_$1') || 'group';
-      let unique = name, n = 2;
-      while (usedNames.has(unique.toLowerCase())) unique = `${name}_${n++}`;
-      usedNames.add(unique.toLowerCase());
-      const order = new Map(model.tables.map((t, i) => [t.key, i]));
-      const sorted = ts.map((t) => t.key).sort((a, b) => order.get(a) - order.get(b));
-      groups.push({ id: sorted.join(','), name: unique, tables: sorted, reasons });
+      return { tables: ts.map((t) => t.key).sort((a, b) => order.get(a) - order.get(b)), reasons, name };
+    });
+  }
+
+  // extraRefs: suggested refs to treat as real (the ones the user has ticked).
+  // Tables that aren't in a TableGroup are clustered into new groups. A TableGroup of
+  // at least opts.splitMin tables (such as one per schema, made by the importer) may be
+  // split: those groups carry `replaces` (the group's name), and taking them moves their
+  // tables out of it (see applyToDbml).
+  function suggestGroups(model, extraRefs = [], opts = {}) {
+    const minSize = opts.minSize ?? 2;
+    const splitMin = opts.splitMin ?? 12;   // smaller groups are easy enough to read as they are
+    const pairs = [];
+    for (const r of model.refs) pairs.push([r.endpoints[0].table, r.endpoints[1].table]);
+    for (const r of extraRefs) pairs.push([r.from.table, r.to.table]);
+    const byKey = new Map(model.tables.map((t) => [t.key, t]));
+    const grouped = new Set(model.groups.flatMap((g) => g.tables));
+    const usedNames = new Set(model.groups.map((g) => g.name.toLowerCase()));
+    const unique = (raw) => {
+      const name = String(raw).replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(\d)/, '_$1') || 'group';
+      let u = name, n = 2;
+      while (usedNames.has(u.toLowerCase())) u = `${name}_${n++}`;
+      usedNames.add(u.toLowerCase());
+      return u;
+    };
+
+    const groups = [];
+    const free = model.tables.filter((t) => !grouped.has(t.key));
+    for (const g of cluster(model, free, pairs, minSize)) groups.push({ id: g.tables.join(','), name: unique(g.name), tables: g.tables, reasons: g.reasons });
+
+    let skipped = 0;
+    for (const existing of model.groups) {
+      const members = [...new Set(existing.tables)].map((k) => byKey.get(k)).filter(Boolean);
+      const parts = members.length >= splitMin ? cluster(model, members, pairs, Math.max(3, minSize)) : [];
+      if (parts.length < 2) { skipped += members.length; continue; }
+      for (const g of parts) {
+        const sub = g.name.toLowerCase().startsWith(existing.name.toLowerCase()) ? g.name : `${existing.name}_${g.name}`;
+        groups.push({
+          id: `${existing.name}:${g.tables.join(',')}`, name: unique(sub), tables: g.tables, replaces: existing.name,
+          reasons: [`part of ${existing.name} (${members.length} tables)`, ...g.reasons],
+        });
+      }
     }
-    groups.sort((a, b) => b.tables.length - a.tables.length || a.name.localeCompare(b.name));
+    groups.sort((a, b) => (a.replaces ? 1 : 0) - (b.replaces ? 1 : 0) || b.tables.length - a.tables.length || a.name.localeCompare(b.name));
     return { groups, skipped };
   }
 
+  // ---------------------------------------------------------------- junctions
+  // Tables that exist to link others many-to-many: order_items(order_id, product_id).
+  // A junction's primary key is made of references to at least two other tables, or it
+  // has no columns besides a surrogate key, the references, and timestamps.
+  // extraRefs: suggested refs to count as real.
+  function junctionTables(model, extraRefs = []) {
+    const out = new Map();   // table key -> { table, links: [table keys], columns: [names] }
+    const outgoing = new Map(model.tables.map((t) => [t.key, new Map()]));   // column -> target table
+    const note = (table, col, target) => { if (table !== target && outgoing.has(table)) outgoing.get(table).set(col, target); };
+    for (const r of model.refs) {
+      const [a, b] = r.endpoints;
+      // the "many" side holds the foreign key; for one-to-one take the left side
+      const [from, to] = r.op === '<' ? [b, a] : [a, b];
+      if (r.op === '<>') continue;
+      from.columns.forEach((c) => note(from.table, c, to.table));
+    }
+    for (const r of extraRefs) note(r.from.table, r.from.column, r.to.table);
+    for (const t of model.tables) {
+      const fks = outgoing.get(t.key);
+      const targets = [...new Set(fks.values())];
+      if (targets.length < 2) continue;
+      const pks = t.columns.filter((c) => c.pk);
+      const compositeOfRefs = pks.length >= 2 && pks.every((c) => fks.has(c.name)) && new Set(pks.map((c) => fks.get(c.name))).size >= 2;
+      const others = t.columns.filter((c) => !fks.has(c.name) && !(c.pk && pks.length === 1) && typeFamily(c.type) !== 'time');
+      const bare = targets.length === 2 && fks.size === 2 && others.length === 0;
+      if (!compositeOfRefs && !bare) continue;
+      const cols = compositeOfRefs ? pks.map((c) => c.name) : [...fks.keys()];
+      out.set(t.key, { table: t.key, links: [...new Set(cols.map((c) => fks.get(c)))], columns: cols });
+    }
+    return [...out.values()];
+  }
   // ------------------------------------------------------------------- DBML
   function tableRef(model, key) {
     const t = model.tables.find((x) => x.key === key);
@@ -3293,6 +3545,7 @@ TableGroup catalog [color: #B5562B] {
     return [...(t.schema && t.schema !== 'public' ? t.schema.split('.') : []), t.name].map(ident).join('.');
   }
 
+  // The text to append for the accepted suggestions.
   function toDbml(model, refs = [], groups = [], opts = {}) {
     if (!refs.length && !groups.length) return '';
     const out = [];
@@ -3310,7 +3563,37 @@ TableGroup catalog [color: #B5562B] {
     return out.join('\n') + '\n';
   }
 
-  return { suggestRefs, suggestGroups, toDbml, louvain, words, singular, typeFamily };
+  // Tables that accepted groups take out of existing TableGroups: [{ group, tables, emptied }].
+  function moves(model, groups = []) {
+    const out = [];
+    for (const existing of model.groups) {
+      const taken = new Set(groups.filter((g) => g.replaces === existing.name).flatMap((g) => g.tables));
+      if (!taken.size) continue;
+      const left = existing.tables.filter((k) => !taken.has(k));
+      out.push({ group: existing.name, tables: [...taken], emptied: !left.length });
+    }
+    return out;
+  }
+
+  // The whole new DBML: src with the tables of split groups taken out of their old
+  // TableGroup (and a group that ends up empty removed), and toDbml(...) appended.
+  function applyToDbml(src, model, refs = [], groups = [], opts = {}) {
+    const lines = String(src).split('\n');
+    const drop = new Set();   // 1-based line numbers
+    for (const m of moves(model, groups)) {
+      const existing = model.groups.find((g) => g.name === m.group);
+      if (m.emptied && existing.endLine) {
+        for (let l = existing.line; l <= existing.endLine; l++) drop.add(l);
+      } else {
+        existing.tables.forEach((k, i) => { if (m.tables.includes(k)) drop.add(existing.entryLines[i]); });
+      }
+    }
+    const kept = lines.filter((_, i) => !drop.has(i + 1)).join('\n').replace(/\s+$/, '');
+    const add = toDbml(model, refs, groups, opts);
+    return add ? `${kept}\n\n${add}` : `${kept}\n`;
+  }
+
+  return { suggestRefs, suggestGroups, junctionTables, toDbml, applyToDbml, moves, louvain, words, singular, typeFamily };
 });
 </script>
   <script>
@@ -3391,7 +3674,9 @@ TableGroup catalog [color: #B5562B] {
     }
     // same colour per group as the diagram (js/colors.js), falling back to the old grey
     const groupColor = new Map(model.groups.map((g) => [g.name, root.DBMLColors ? root.DBMLColors.groupColor(model, g) : g.color]));
-    return { tables, ids, groupOf, groupColor, enumUsers, rel, fk, hasRefs: model.refs.length > 0 };
+    // tables that link two or more others many-to-many (js/suggest.js)
+    const junctions = new Map((root.DBMLSuggest ? root.DBMLSuggest.junctionTables(model) : []).map((j) => [j.table, j]));
+    return { tables, ids, groupOf, groupColor, enumUsers, rel, fk, junctions, hasRefs: model.refs.length > 0 };
   }
 
   const tLink = (ix, key, label) => `<a href="#${ix.ids.get(`t:${key}`)}" data-table="${esc(key)}">${esc(label || key)}</a>`;
@@ -3476,6 +3761,8 @@ TableGroup catalog [color: #B5562B] {
     h += `<header class="d-head"><span class="d-swatch" style="background:${color}"></span><h2>${esc(t.name)}</h2>`;
     if (t.schema) h += `<span class="d-chip">${esc(t.schema)}</span>`;
     if (t.alias) h += `<span class="d-chip">alias ${esc(t.alias)}</span>`;
+    const junction = ix.junctions.get(t.key);
+    if (junction) h += '<span class="d-chip" title="A table that links others many-to-many">junction</span>';
     if (g && g.name !== t.schema) h += `<a class="d-chip d-group" href="#${ix.ids.get(`g:${g.name}`)}" data-group="${esc(g.name)}" style="--c:${safeColor(ix.groupColor.get(g.name), GROUP)}">${esc(g.name)}</a>`;
     h += '<span class="d-spacer"></span>';
     if (!opts.export) {
@@ -3484,6 +3771,10 @@ TableGroup catalog [color: #B5562B] {
     }
     h += '</header>';
     if (t.note) h += `<p class="d-note">${esc(t.note)}</p>`;
+    if (junction) {
+      const names = junction.links.map((k) => tLink(ix, k));
+      h += `<p class="d-muted d-junction">Links ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} many-to-many. Join through <code>${junction.columns.map(esc).join('</code>, <code>')}</code>.</p>`;
+    }
 
     const rr = ix.rel.get(t.key);
     const nRel = rr.out.length + rr.in.length + rr.other.length;
@@ -3628,6 +3919,7 @@ TableGroup catalog [color: #B5562B] {
 .erd-docs h4 { font-size: 12.5px; margin: 14px 0 6px; color: var(--muted); font-weight: 600; }
 .erd-docs .d-muted { color: var(--muted); margin: 0; }
 .erd-docs .d-note { white-space: pre-wrap; margin: 8px 0 0; max-width: 72ch; }
+.erd-docs .d-junction { margin: 8px 0 0; }
 .erd-docs .d-stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 6px; }
 .erd-docs .d-stats span { background: var(--soft); border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 13px; }
 .erd-docs .d-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
@@ -4444,7 +4736,7 @@ ${EXPORT_CSS}</style>
     impResult = null;
     const text = impText.value;
     if (!text.trim()) {
-      impSummary.innerHTML = 'The generated DBML will appear here.<span class="muted">This input has no foreign-key information. After importing you can review relationships suggested from column names.</span>';
+      impSummary.innerHTML = 'The generated DBML will appear here.<span class="muted">Without foreign-key columns, you can review relationships suggested from column names after importing.</span>';
       return;
     }
     const res = DBMLImport.convert(text, { groupBySchema: impGroup.checked });
@@ -4468,8 +4760,9 @@ ${EXPORT_CSS}</style>
     if (res.stats) {
       const st = res.stats;
       const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-      impSummary.innerHTML = `<b>${plural(st.tables, 'table')}</b> · ${plural(st.columns, 'column')} · ${plural(st.schemas, 'schema')} · ${plural(st.databases, 'database')}` +
-        '<span class="muted">No relationships in this input. Likely ones can be suggested from column names after importing.</span>';
+      impSummary.innerHTML = `<b>${plural(st.tables, 'table')}</b> · ${plural(st.columns, 'column')} · ${plural(st.refs, 'foreign key')} · ${plural(st.schemas, 'schema')} · ${plural(st.databases, 'database')}` +
+        (st.refs ? '<span class="muted">Foreign keys come from the referenced_table and referenced_column values. Others can be suggested from column names after importing.</span>'
+          : '<span class="muted">No relationships in this input. Likely ones can be suggested from column names after importing.</span>');
       impPre.innerHTML = DBMLEditor.highlight(res.dbml);
     } else {
       impSummary.textContent = 'Nothing to import yet.';
@@ -4588,7 +4881,7 @@ ${EXPORT_CSS}</style>
       `<input type="checkbox" data-ref="${i}"${on.has(r.id) ? ' checked' : ''}>` +
       `<span class="sg-main"><span class="sg-conf ${r.level}" title="Confidence ${Math.round(r.confidence * 100)}%">${LEVEL[r.level]}</span>` +
       `${tref(r.from.table, r.from.column)}<span class="sg-arrow" aria-label="references">→</span>${tref(r.to.table, r.to.column)}` +
-      `<span class="sg-card">${r.cardinality}</span></span>` +
+      `<span class="sg-card">${r.junction ? 'junction · ' : ''}${r.cardinality}</span></span>` +
       `<span class="sg-why">${esc(r.reasons.join(' · '))}</span></label></li>`).join('');
     renderSuggestGroups();
   }
@@ -4601,7 +4894,8 @@ ${EXPORT_CSS}</style>
     const notes = [];
     if (!res.groups.length) notes.push('No groups found. Groups come from relationships and shared name prefixes such as <code>auth_</code>, and need at least four tables that are not already in a TableGroup.');
     else notes.push('Clusters of tables that are closely connected to each other. Rename a group by editing its name.');
-    if (res.skipped) notes.push(`${plural(res.skipped, 'table')} already in a TableGroup ${res.skipped === 1 ? 'is' : 'are'} left out.`);
+    if (res.groups.some((g) => g.replaces)) notes.push('Groups marked “from” split a large TableGroup: adding one moves its tables out of that group.');
+    if (res.skipped) notes.push(`${plural(res.skipped, 'table')} in TableGroups of fewer than 12 tables ${res.skipped === 1 ? 'is' : 'are'} left where ${res.skipped === 1 ? 'it is' : 'they are'}.`);
     sgGroupsNote.innerHTML = notes.join(' ');
     sgGroups.innerHTML = res.groups.map((g, i) => {
       const checked = !sg.groupOff.has(g.id);
@@ -4609,7 +4903,7 @@ ${EXPORT_CSS}</style>
       return `<li><label class="sg-item${checked ? ' on' : ''}">` +
         `<input type="checkbox" data-group="${i}"${checked ? ' checked' : ''}>` +
         `<span class="sg-main"><input class="sg-name" data-name="${i}" value="${esc(name)}" aria-label="Group name" spellcheck="false">` +
-        `<span class="sg-card">${plural(g.tables.length, 'table')}</span></span>` +
+        `<span class="sg-card">${g.replaces ? `from ${esc(g.replaces)} · ` : ''}${plural(g.tables.length, 'table')}</span></span>` +
         `<span class="sg-why"><span class="sg-tables">${g.tables.map(esc).join(', ')}</span>` +
         `${g.reasons.length ? `<br>${esc(g.reasons.join(' · '))}` : ''}</span></label></li>`;
     }).join('');
@@ -4626,6 +4920,8 @@ ${EXPORT_CSS}</style>
   function renderSuggestPreview() {
     const { refs, groups } = chosenSuggestions();
     sg.dbml = DBMLSuggest.toDbml(sg.model, refs, groups);
+    sg.result = sg.dbml ? DBMLSuggest.applyToDbml(editor.value, sg.model, refs, groups) : '';
+    const moved = DBMLSuggest.moves(sg.model, groups);
     sgSummary.classList.remove('bad');
     sgGo.disabled = !sg.dbml;
     sgGo.textContent = sg.dbml ? `Add ${[refs.length && plural(refs.length, 'relationship'), groups.length && plural(groups.length, 'group')].filter(Boolean).join(' and ')}` : 'Add to DBML';
@@ -4635,14 +4931,15 @@ ${EXPORT_CSS}</style>
       return;
     }
     try {
-      DBML.parse(`${editor.value.replace(/\s+$/, '')}\n\n${sg.dbml}`);
+      DBML.parse(sg.result);
     } catch (e) {
       sgSummary.classList.add('bad');
       sgSummary.innerHTML = `This wouldn't parse: ${esc(e.message)}.`;
       sgGo.disabled = true;
     }
     if (!sgSummary.classList.contains('bad')) {
-      sgSummary.innerHTML = `<b>${plural(refs.length, 'relationship')}</b> · ${plural(groups.length, 'group')}<span class="muted">Added to the end of your DBML.</span>`;
+      const moveText = moved.map((m) => m.emptied ? `TableGroup ${esc(m.group)} is replaced` : `${plural(m.tables.length, 'table')} move${m.tables.length === 1 ? 's' : ''} out of TableGroup ${esc(m.group)}`).join('; ');
+      sgSummary.innerHTML = `<b>${plural(refs.length, 'relationship')}</b> · ${plural(groups.length, 'group')}<span class="muted">Added to the end of your DBML.${moveText ? ` ${moveText}.` : ''}</span>`;
     }
     sgPre.innerHTML = DBMLEditor.highlight(sg.dbml);
   }
@@ -4652,7 +4949,7 @@ ${EXPORT_CSS}</style>
     const { refs, groups } = chosenSuggestions();
     const arrange = sg.arrange;
     store.set('previous', editor.value);
-    editor.value = `${editor.value.replace(/\s+$/, '')}\n\n${sg.dbml}`;
+    editor.value = sg.result;
     update();
     if (arrange) autoArrange();
     closeSuggest();

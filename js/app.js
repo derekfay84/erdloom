@@ -678,7 +678,7 @@
     impResult = null;
     const text = impText.value;
     if (!text.trim()) {
-      impSummary.innerHTML = 'The generated DBML will appear here.<span class="muted">This input has no foreign-key information. After importing you can review relationships suggested from column names.</span>';
+      impSummary.innerHTML = 'The generated DBML will appear here.<span class="muted">Without foreign-key columns, you can review relationships suggested from column names after importing.</span>';
       return;
     }
     const res = DBMLImport.convert(text, { groupBySchema: impGroup.checked });
@@ -702,8 +702,9 @@
     if (res.stats) {
       const st = res.stats;
       const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
-      impSummary.innerHTML = `<b>${plural(st.tables, 'table')}</b> · ${plural(st.columns, 'column')} · ${plural(st.schemas, 'schema')} · ${plural(st.databases, 'database')}` +
-        '<span class="muted">No relationships in this input. Likely ones can be suggested from column names after importing.</span>';
+      impSummary.innerHTML = `<b>${plural(st.tables, 'table')}</b> · ${plural(st.columns, 'column')} · ${plural(st.refs, 'foreign key')} · ${plural(st.schemas, 'schema')} · ${plural(st.databases, 'database')}` +
+        (st.refs ? '<span class="muted">Foreign keys come from the referenced_table and referenced_column values. Others can be suggested from column names after importing.</span>'
+          : '<span class="muted">No relationships in this input. Likely ones can be suggested from column names after importing.</span>');
       impPre.innerHTML = DBMLEditor.highlight(res.dbml);
     } else {
       impSummary.textContent = 'Nothing to import yet.';
@@ -822,7 +823,7 @@
       `<input type="checkbox" data-ref="${i}"${on.has(r.id) ? ' checked' : ''}>` +
       `<span class="sg-main"><span class="sg-conf ${r.level}" title="Confidence ${Math.round(r.confidence * 100)}%">${LEVEL[r.level]}</span>` +
       `${tref(r.from.table, r.from.column)}<span class="sg-arrow" aria-label="references">→</span>${tref(r.to.table, r.to.column)}` +
-      `<span class="sg-card">${r.cardinality}</span></span>` +
+      `<span class="sg-card">${r.junction ? 'junction · ' : ''}${r.cardinality}</span></span>` +
       `<span class="sg-why">${esc(r.reasons.join(' · '))}</span></label></li>`).join('');
     renderSuggestGroups();
   }
@@ -835,7 +836,8 @@
     const notes = [];
     if (!res.groups.length) notes.push('No groups found. Groups come from relationships and shared name prefixes such as <code>auth_</code>, and need at least four tables that are not already in a TableGroup.');
     else notes.push('Clusters of tables that are closely connected to each other. Rename a group by editing its name.');
-    if (res.skipped) notes.push(`${plural(res.skipped, 'table')} already in a TableGroup ${res.skipped === 1 ? 'is' : 'are'} left out.`);
+    if (res.groups.some((g) => g.replaces)) notes.push('Groups marked “from” split a large TableGroup: adding one moves its tables out of that group.');
+    if (res.skipped) notes.push(`${plural(res.skipped, 'table')} in TableGroups of fewer than 12 tables ${res.skipped === 1 ? 'is' : 'are'} left where ${res.skipped === 1 ? 'it is' : 'they are'}.`);
     sgGroupsNote.innerHTML = notes.join(' ');
     sgGroups.innerHTML = res.groups.map((g, i) => {
       const checked = !sg.groupOff.has(g.id);
@@ -843,7 +845,7 @@
       return `<li><label class="sg-item${checked ? ' on' : ''}">` +
         `<input type="checkbox" data-group="${i}"${checked ? ' checked' : ''}>` +
         `<span class="sg-main"><input class="sg-name" data-name="${i}" value="${esc(name)}" aria-label="Group name" spellcheck="false">` +
-        `<span class="sg-card">${plural(g.tables.length, 'table')}</span></span>` +
+        `<span class="sg-card">${g.replaces ? `from ${esc(g.replaces)} · ` : ''}${plural(g.tables.length, 'table')}</span></span>` +
         `<span class="sg-why"><span class="sg-tables">${g.tables.map(esc).join(', ')}</span>` +
         `${g.reasons.length ? `<br>${esc(g.reasons.join(' · '))}` : ''}</span></label></li>`;
     }).join('');
@@ -860,6 +862,8 @@
   function renderSuggestPreview() {
     const { refs, groups } = chosenSuggestions();
     sg.dbml = DBMLSuggest.toDbml(sg.model, refs, groups);
+    sg.result = sg.dbml ? DBMLSuggest.applyToDbml(editor.value, sg.model, refs, groups) : '';
+    const moved = DBMLSuggest.moves(sg.model, groups);
     sgSummary.classList.remove('bad');
     sgGo.disabled = !sg.dbml;
     sgGo.textContent = sg.dbml ? `Add ${[refs.length && plural(refs.length, 'relationship'), groups.length && plural(groups.length, 'group')].filter(Boolean).join(' and ')}` : 'Add to DBML';
@@ -869,14 +873,15 @@
       return;
     }
     try {
-      DBML.parse(`${editor.value.replace(/\s+$/, '')}\n\n${sg.dbml}`);
+      DBML.parse(sg.result);
     } catch (e) {
       sgSummary.classList.add('bad');
       sgSummary.innerHTML = `This wouldn't parse: ${esc(e.message)}.`;
       sgGo.disabled = true;
     }
     if (!sgSummary.classList.contains('bad')) {
-      sgSummary.innerHTML = `<b>${plural(refs.length, 'relationship')}</b> · ${plural(groups.length, 'group')}<span class="muted">Added to the end of your DBML.</span>`;
+      const moveText = moved.map((m) => m.emptied ? `TableGroup ${esc(m.group)} is replaced` : `${plural(m.tables.length, 'table')} move${m.tables.length === 1 ? 's' : ''} out of TableGroup ${esc(m.group)}`).join('; ');
+      sgSummary.innerHTML = `<b>${plural(refs.length, 'relationship')}</b> · ${plural(groups.length, 'group')}<span class="muted">Added to the end of your DBML.${moveText ? ` ${moveText}.` : ''}</span>`;
     }
     sgPre.innerHTML = DBMLEditor.highlight(sg.dbml);
   }
@@ -886,7 +891,7 @@
     const { refs, groups } = chosenSuggestions();
     const arrange = sg.arrange;
     store.set('previous', editor.value);
-    editor.value = `${editor.value.replace(/\s+$/, '')}\n\n${sg.dbml}`;
+    editor.value = sg.result;
     update();
     if (arrange) autoArrange();
     closeSuggest();

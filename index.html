@@ -100,6 +100,7 @@
         <section class="imp-input">
           <p class="imp-help">Paste rows or choose a CSV file with these six columns. The header row is optional if the columns are in this order.</p>
           <code class="imp-cols">database_name, schema_name, table_name, column_name, data_type, is_primary_key</code>
+          <p class="imp-help">With a header row you can add <code>is_nullable</code>, <code>is_unique</code> and, for foreign keys, <code>referenced_schema</code>, <code>referenced_table</code>, <code>referenced_column</code> (and <code>constraint_name</code> for keys of several columns).</p>
           <div class="imp-actions">
             <button id="imp-file-btn">Choose CSV file…</button>
             <button id="imp-example">Use example rows</button>
