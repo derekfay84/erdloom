@@ -75,7 +75,9 @@
     }
     // same colour per group as the diagram (js/colors.js), falling back to the old grey
     const groupColor = new Map(model.groups.map((g) => [g.name, root.DBMLColors ? root.DBMLColors.groupColor(model, g) : g.color]));
-    return { tables, ids, groupOf, groupColor, enumUsers, rel, fk, hasRefs: model.refs.length > 0 };
+    // tables that link two or more others many-to-many (js/suggest.js)
+    const junctions = new Map((root.DBMLSuggest ? root.DBMLSuggest.junctionTables(model) : []).map((j) => [j.table, j]));
+    return { tables, ids, groupOf, groupColor, enumUsers, rel, fk, junctions, hasRefs: model.refs.length > 0 };
   }
 
   const tLink = (ix, key, label) => `<a href="#${ix.ids.get(`t:${key}`)}" data-table="${esc(key)}">${esc(label || key)}</a>`;
@@ -160,6 +162,8 @@
     h += `<header class="d-head"><span class="d-swatch" style="background:${color}"></span><h2>${esc(t.name)}</h2>`;
     if (t.schema) h += `<span class="d-chip">${esc(t.schema)}</span>`;
     if (t.alias) h += `<span class="d-chip">alias ${esc(t.alias)}</span>`;
+    const junction = ix.junctions.get(t.key);
+    if (junction) h += '<span class="d-chip" title="A table that links others many-to-many">junction</span>';
     if (g && g.name !== t.schema) h += `<a class="d-chip d-group" href="#${ix.ids.get(`g:${g.name}`)}" data-group="${esc(g.name)}" style="--c:${safeColor(ix.groupColor.get(g.name), GROUP)}">${esc(g.name)}</a>`;
     h += '<span class="d-spacer"></span>';
     if (!opts.export) {
@@ -168,6 +172,10 @@
     }
     h += '</header>';
     if (t.note) h += `<p class="d-note">${esc(t.note)}</p>`;
+    if (junction) {
+      const names = junction.links.map((k) => tLink(ix, k));
+      h += `<p class="d-muted d-junction">Links ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} many-to-many. Join through <code>${junction.columns.map(esc).join('</code>, <code>')}</code>.</p>`;
+    }
 
     const rr = ix.rel.get(t.key);
     const nRel = rr.out.length + rr.in.length + rr.other.length;
@@ -312,6 +320,7 @@
 .erd-docs h4 { font-size: 12.5px; margin: 14px 0 6px; color: var(--muted); font-weight: 600; }
 .erd-docs .d-muted { color: var(--muted); margin: 0; }
 .erd-docs .d-note { white-space: pre-wrap; margin: 8px 0 0; max-width: 72ch; }
+.erd-docs .d-junction { margin: 8px 0 0; }
 .erd-docs .d-stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0 6px; }
 .erd-docs .d-stats span { background: var(--soft); border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 13px; }
 .erd-docs .d-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }

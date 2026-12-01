@@ -53,28 +53,44 @@ Press **D** (or use the Diagram/Docs switch) for a reference page built from the
 
 ![The import dialog converting information-schema rows into DBML](docs/images/import.png)
 
-**Import** turns rows with exactly these columns into DBML:
+**Import** turns rows with these columns into DBML:
 
 ```
 database_name, schema_name, table_name, column_name, data_type, is_primary_key
 ```
 
+With a header row, these optional columns are read too:
+
+| Column | Becomes |
+| --- | --- |
+| `is_nullable` | `not null` when it is `NO` |
+| `is_unique` | `unique` (for single-column unique constraints) |
+| `referenced_schema`, `referenced_table`, `referenced_column` | A foreign key. An empty `referenced_schema` means the same schema |
+| `constraint_name` | Joins the rows of a foreign key with several columns into one `Ref` |
+
+Common alternative names work as well, such as `table_catalog`/`table_schema` or `foreign_table_name`/`foreign_column_name`.
+
 - Paste text or choose (or drop) a CSV file. Comma, tab, semicolon and pipe separators are detected automatically.
-- The header row is optional if the columns are in the order above. With a header, any order works and extra columns are ignored.
+- The header row is optional if the six columns are in the order above. With a header, any order works and other columns are ignored.
 - `is_primary_key` accepts `YES`/`NO`, `true`/`false`, `t`/`f`, `1`/`0` and `PRI`. A table with several key columns gets a composite primary key.
 - Tables are qualified by schema and grouped by schema.
 - You see the generated DBML and any skipped rows before importing. You can then replace your DBML (and restore it later from the command palette) or add the new tables to it.
-- These six columns carry no foreign-key information, so the import itself creates no relationships. By default the **Suggest** review opens straight afterwards (see below).
+- Foreign keys are created only from the `referenced_*` columns. A foreign key to a table or column that isn't in the input is skipped with a warning. By default the **Suggest** review opens straight afterwards to propose the relationships the input doesn't have (see below).
 
 ### Suggest relationships and groups
 
 **Suggest** (or ⌘/Ctrl+K → *Suggest relationships and groups*) proposes `Ref`s and `TableGroup`s for the current DBML. It runs entirely in the browser and uses only what the schema says: table and column names, types and keys. It doesn't use AI or need a network connection.
 
-- **Relationships** come from naming patterns: `customer_id` → `customers.id`, `orderId` → `orders.id`, `country_code` → `countries.code` (when `code` is a key), a column with the same name as another table's primary key, role prefixes such as `billing_address_id` → `addresses.id`, and self-references such as `parent_id` or `manager_employee_id`. Plurals and prefixes like `tbl_` or `auth_` are handled.
-- Each suggestion is checked against the target: it must point at a primary key or unique column (or a bare `id` when the table declares no key), and the two column types must be compatible. A unique or primary-key column on the referencing side makes it one-to-one.
+- **Relationships** come from naming patterns: `customer_id` → `customers.id`, `orderId` → `orders.id`, `country_code` → `countries.code` (when `code` is a key), a column with the same name as another table's primary key, role prefixes such as `billing_address_id` → `addresses.id`, and self-references such as `parent_id` or `manager_employee_id`. Plurals and prefixes like `tbl_`, `dim_` or `auth_` are handled.
+- **Abbreviations** match too: `cust_id` → `customers`, `DeptID` → `Department`, `bank_account_id` → `BankAcct`. These get lower confidence.
+- **People by role**: `created_by`, `approved_by`, `owner_id`, `assignee_id`, `author_id`, `sales_rep_key` and similar point at the users, employees or people table.
+- Each suggestion is checked against the target: it must point at a primary key or unique column, and the two column types must be compatible. When a table declares no primary key, as is common in data warehouses, a bare `id` or a key named after the table (`customer_key` in `dim_customer`) is assumed instead. A unique or primary-key column on the referencing side makes it one-to-one.
+- **Junction tables** that link two tables many-to-many (`order_items` with a primary key of `order_id` and `product_id`) are marked in the review and in the Docs tab.
 - Each one gets **High**, **Medium** or **Low** confidence, and the reasons are shown next to it. Columns that already have a reference are skipped.
-- **Groups** come from community detection (Louvain) on the graph of relationships, including the suggested ones you have ticked, with a pull towards tables that share a name prefix. They are named after a shared prefix or the best-connected table, and you can rename them. Tables that are already in a `TableGroup` are left out.
+- **Groups** come from community detection (Louvain) on the graph of relationships, including the suggested ones you have ticked, with a pull towards tables that share a name prefix. Tables that many others point at, such as `users` or `dim_date`, pull less, so they don't drag everything into one group. Groups are named after a shared prefix or the best-connected table, and you can rename them.
+- Tables already in a `TableGroup` of fewer than 12 tables are left where they are. A larger `TableGroup`, such as the one per schema that the import makes, can be split. Adding a split group moves its tables out of the old group, and the old group is removed once it's empty.
 - Nothing changes until you tick what you want and press **Add**. The accepted `Ref`s and `TableGroup`s are appended to your DBML, and ⌘/Ctrl+K → *Restore previous DBML* undoes it.
+- `test/benchmark.js` measures the suggestions against three fictional schemas with known foreign keys: a retail database, an HR database in SQL Server style and a data warehouse without declared keys. Run `node test/benchmark.js` to see precision, recall and grouping for each.
 
 ## DBML support
 
@@ -129,6 +145,7 @@ npm start        # serves the folder at http://localhost:5173 (uses Python 3)
 | `js/sample.js` | The fictional example schema |
 | `scripts/build.mjs` | Inlines everything into `dist/erdloom.html` |
 | `test/` | Parser, importer, suggestion, layout and colour tests |
+| `test/benchmark.js`, `test/fixtures/` | Accuracy benchmark for suggestions: information-schema exports with their real foreign keys |
 
 `DBML.parse(src)` returns `{ project, tables, refs, enums, groups, notes }`, or throws a `DBMLError` with `line` and `col`.
 

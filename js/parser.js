@@ -411,7 +411,7 @@
         tables.push({ parts: this.dottedName('a table name'), line: t.line, col: t.col });
         this.endOfLine();
       }
-      return { name, settings, tables, note, line: kw.line, col: kw.col };
+      return { name, settings, tables, note, line: kw.line, col: kw.col, endLine: this.t[this.p - 1].line };
     }
 
     parseStickyNote() {
@@ -675,7 +675,8 @@
       for (const s of g.settings) settings[s.key] = valueText(s.value);
       return {
         name: g.name, note: g.note || settings.note || null, color: settings.color || null,
-        tables: g.tables.map((x) => resolveTable(x.parts, x).key), line: g.line,
+        tables: g.tables.map((x) => resolveTable(x.parts, x).key), line: g.line, endLine: g.endLine,
+        entryLines: g.tables.map((x) => x.line),
       };
     });
 

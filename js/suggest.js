@@ -45,14 +45,52 @@
 
   // Prefixes some teams put on every table name; they say nothing about the table.
   const NOISE_PREFIX = new Set(['tbl', 'tb', 't', 'dim', 'fact', 'fct', 'stg', 'raw', 'src', 'ref', 'lkp', 'lu']);
+  // ...and suffixes that do the same: customer_master, product_lkp.
+  const NOISE_SUFFIX = new Set(['tbl', 'table', 'master', 'mst', 'lkp', 'lookup']);
   const tableWords = (name) => {
     const ws = words(name);
     while (ws.length > 1 && NOISE_PREFIX.has(ws[0])) ws.shift();
+    while (ws.length > 1 && NOISE_SUFFIX.has(ws[ws.length - 1])) ws.pop();
     return ws;
   };
 
-  // Words that mark a column as pointing at something: customer_id, fk_customer, customer_fk.
-  const KEY_WORDS = new Set(['id', 'fk', 'key', 'uuid', 'guid', 'ref', 'code', 'no', 'num', 'number']);
+  // Words that mark a column as pointing at something: customer_id, fk_customer, customer_fk,
+  // and warehouse surrogate keys such as customer_sk.
+  const KEY_WORDS = new Set(['id', 'fk', 'key', 'uuid', 'guid', 'ref', 'code', 'cd', 'no', 'num', 'nbr', 'number', 'sk']);
+
+  // Columns that name a person by their role: created_by, approved_by, owner_id, assignee_id.
+  const PERSON_ROLES = new Set(['owner', 'assignee', 'author', 'creator', 'approver', 'reviewer', 'requester', 'requestor',
+    'reporter', 'manager', 'mgr', 'supervisor', 'lead', 'rep', 'salesperson', 'agent', 'interviewer', 'recruiter',
+    'editor', 'sender', 'recipient', 'operator', 'handler', 'host', 'organizer', 'organiser', 'moderator', 'admin', 'actor', 'modifier', 'updater']);
+  // "group_by" and friends are not people.
+  const NOT_PERSON_BY = new Set(['group', 'order', 'sort', 'partition', 'cluster', 'pivot']);
+  // Tables that hold people, best first.
+  const PERSON_TABLES = ['user', 'employee', 'person', 'staff', 'member', 'account_user', 'admin'];
+  // Abbreviations that aren't just the start or the consonants of the word.
+  const ABBREV = { txn: 'transaction', trx: 'transaction', xact: 'transaction', mgr: 'manager' };
+
+  // "cust" ~ "customer", "dept" ~ "department", "acct" ~ "account": the short word keeps the first
+  // letter and the rest of its letters in order, and is at least three letters long.
+  function isAbbrev(short, long) {
+    if (ABBREV[short] === long) return true;
+    if (short.length < 3 || short.length >= long.length - 1 || short[0] !== long[0]) return false;
+    let j = 0;
+    for (const ch of long) if (ch === short[j]) j++;
+    return j === short.length;
+  }
+  // Word lists that match, allowing abbreviations either way; the last word may be plural.
+  function abbrevMatch(a, b) {
+    if (a.length !== b.length) return false;
+    let abbreviated = false;
+    for (let i = 0; i < a.length; i++) {
+      const x = i === a.length - 1 ? singular(a[i]) : a[i];
+      const y = i === b.length - 1 ? singular(b[i]) : b[i];
+      if (x === y) continue;
+      if (isAbbrev(x, y) || isAbbrev(y, x) || isAbbrev(a[i], y) || isAbbrev(b[i], x)) { abbreviated = true; continue; }
+      return false;
+    }
+    return abbreviated;
+  }
   // Leading words that point a column back at its own table: parent_id, previous_version_id.
   const SELF_ROLES = new Set(['parent', 'root', 'previous', 'prev', 'next', 'original', 'predecessor', 'successor', 'replaced', 'superseded', 'merged', 'duplicate', 'master']);
 
@@ -85,18 +123,30 @@
 
   // --------------------------------------------------------------- targets
   // The columns a reference can point at: a single-column primary key, unique
-  // columns, and a bare "id" when the table declares no primary key at all.
+  // columns, and when the table declares no primary key at all (common in data
+  // warehouses), a bare "id" or a key named after the table: customer_key in
+  // dim_customer, CustomerID in Customer.
   function keyColumns(t) {
     const pks = t.columns.filter((c) => c.pk);
     const out = [];
     if (pks.length === 1) out.push({ col: pks[0], declared: true });
     for (const c of t.columns) if (c.unique && !c.pk) out.push({ col: c, declared: true });
     if (!pks.length) {
-      const id = t.columns.find((c) => c.name.toLowerCase() === 'id');
-      if (id && !out.some((o) => o.col === id)) out.push({ col: id, declared: false });
+      const own = stemKey(tableWords(t.name));
+      const assumed = t.columns.filter((c) => {
+        const ws = words(c.name);
+        if (ws.join('_') === 'id' || ws.join('_') === 'key') return true;
+        return ws.length > 1 && KEY_WORDS.has(ws[ws.length - 1]) && stemKey(ws.slice(0, -1)) === own;
+      });
+      // A key named after its own table is good evidence; a bare "id" less so.
+      for (const c of assumed) if (!out.some((o) => o.col === c)) out.push({ col: c, declared: false, named: words(c.name).length > 1 });
     }
     return out;
   }
+  const isPersonTable = (t) => {
+    const ws = tableWords(t.name);
+    return PERSON_TABLES.includes(stemKey(ws)) || PERSON_TABLES.includes(singular(ws[ws.length - 1]));
+  };
 
   function tableIndex(model) {
     const full = new Map();     // stem of the whole name -> tables
@@ -108,7 +158,10 @@
       if (t.alias) add(full, stemKey(words(t.alias)), t);
       for (let i = 1; i < ws.length; i++) add(tail, stemKey(ws.slice(i)), t);
     }
-    return { full, tail };
+    const list = model.tables.map((t) => ({ t, ws: tableWords(t.name) }));
+    // Tables whose name matches these words with an abbreviation: [cust] -> customers, [bank, account] -> BankAcct
+    const abbrev = (ws) => list.filter((x) => abbrevMatch(ws, x.ws)).map((x) => x.t);
+    return { full, tail, abbrev };
   }
 
   // ------------------------------------------------------------ relationships
@@ -126,6 +179,7 @@
       });
     }
 
+    const personTables = model.tables.filter(isPersonTable);
     const found = new Map();   // "from|to" -> candidate
     let hits = 0;              // candidates offered so far, to tell whether a column matched
     function offer(t, c, target, key, base, reasons) {
@@ -137,7 +191,7 @@
       let score = base + fit.adj;
       const why = reasons.slice();
       why.push(fit.why);
-      if (!key.declared) { score -= 0.15; why.push(`${target.key} declares no primary key, so “${key.col.name}” is assumed`); }
+      if (!key.declared) { score -= key.named ? 0.05 : 0.15; why.push(`${target.key} declares no primary key, so “${key.col.name}” is assumed`); }
       if ((t.schema || '') !== (target.schema || '')) { score -= 0.05; why.push('crosses schemas'); }
       const prev = found.get(id);
       if (prev && prev.score >= score) return;
@@ -194,8 +248,10 @@
             const k = stemKey(part);
             const selfOk = role.length > 0;   // manager_employee_id, referred_by_customer_id
             const usable = (list) => (list || []).filter((x) => x !== t || selfOk);
-            // a match on the whole table name beats one on the end of a name
-            const pools = usable(idx.full.get(k)).length ? [[usable(idx.full.get(k)), 'full']] : [[usable(idx.tail.get(k)), 'tail']];
+            // a match on the whole table name beats one on the end of a name, which beats an abbreviation
+            const pools = usable(idx.full.get(k)).length ? [[usable(idx.full.get(k)), 'full']]
+              : usable(idx.tail.get(k)).length ? [[usable(idx.tail.get(k)), 'tail']]
+              : keyWs.length ? [[usable(idx.abbrev(part)), 'abbrev']] : [];   // abbreviations only with a key word: cust_id, not cust
             for (const [tables, kind] of pools) {
               let pool = tables;
               if (!pool.length) continue;
@@ -213,6 +269,8 @@
                      || keys.find((x) => words(x.col.name).join('_') === [...part, ...keyWs].join('_'));
                   // customer_id -> customers.customer_number? no; but customer_id -> customers.pk when the key word is "id"
                   if (!key && keyWs[0] === 'id') key = keys.find((x) => x.col.pk && x.declared);
+                  // cust_key -> dim_customer.customer_key: a key the table is named after, ending in the same key word
+                  if (!key) key = keys.find((x) => !x.col.unique && words(x.col.name).length > 1 && words(x.col.name).pop() === keyWs[keyWs.length - 1]);
                 }
                 if (!key) continue;
                 const self = target === t;
@@ -222,12 +280,41 @@
                 else if (role.length) { base = 0.72; why = `“${part.join('_')}” matches table ${target.key} (role: ${role.join('_')})`; }
                 else { base = 0.85; why = `“${c.name}” matches table ${target.key}`; }
                 if (kind === 'tail') { base -= 0.15; why += ` by the end of its name`; }
+                if (kind === 'abbrev') { base -= 0.15; why = why.replace('matches table', 'looks like an abbreviation of table'); }
                 if (pool.length > 1) { base -= 0.25; why += `; ${pool.length} tables could match`; }
                 offer(t, c, target, key, base, [why]);
               }
             }
             // longest match wins: don't also try "address" once "billing_address" matched
             if (hits > hitsBefore) break;
+          }
+        }
+
+        // 4. A person named by their role: created_by, approved_by, owner_id, sales_rep_key -> users / employees
+        if (hits === hitsBefore && personTables.length) {
+          let roleWs = ws;
+          const keyWs = KEY_WORDS.has(roleWs[roleWs.length - 1]) && roleWs.length > 1 ? [roleWs[roleWs.length - 1]] : [];
+          if (keyWs.length) roleWs = roleWs.slice(0, -1);
+          const by = roleWs.length > 1 && roleWs[roleWs.length - 1] === 'by' && !NOT_PERSON_BY.has(roleWs[roleWs.length - 2]);
+          const role = roleWs.find((w) => PERSON_ROLES.has(w));
+          if (by || role) {
+            // the best kind of person table, in the same schema if there is one there
+            const rank = (x) => { const ws2 = tableWords(x.name); const i = PERSON_TABLES.indexOf(singular(ws2[ws2.length - 1])); return i < 0 ? PERSON_TABLES.length : i; };
+            const best = Math.min(...personTables.map(rank));
+            let pool = personTables.filter((x) => rank(x) === best && (x !== t || role));
+            const same = pool.filter((x) => (x.schema || '') === (t.schema || ''));
+            if (same.length) pool = same;
+            for (const target of pool) {
+              const keys = keysOf.get(target.key);
+              let key = keys.find((x) => x.col.pk && x.declared);
+              if (!key && keyWs.length) key = keys.find((x) => !x.declared && words(x.col.name).pop() === keyWs[0]);
+              if (!key) key = keys.find((x) => !x.declared);
+              if (!key) continue;
+              let base = 0.72;
+              let why = by ? `“${c.name}” names the person who did it, so ${target.key}` : `“${role}” is a person's role, so ${target.key}`;
+              if (pool.length > 1) { base -= 0.25; why += `; ${pool.length} tables could match`; }
+              offer(t, c, target, key, base, [why]);
+            }
           }
         }
       }
@@ -261,6 +348,14 @@
           reasons: f.reasons.concat(oneToOne ? [`${f.c.name} is ${sole ? 'the primary key' : 'unique'}, so one-to-one`] : []),
         });
       }
+    }
+    // References out of a junction table (order_items -> orders, products) say so: the table links them many-to-many.
+    const junctions = new Map(junctionTables(model, out).map((j) => [j.table, j]));
+    for (const r of out) {
+      const j = junctions.get(r.from.table);
+      if (!j || !j.columns.includes(r.from.column)) continue;
+      r.junction = true;
+      r.reasons.push(`${r.from.table} links ${j.links.join(' and ')} many-to-many`);
     }
     const order = new Map(model.tables.map((t, i) => [t.key, i]));
     out.sort((a, b) => b.confidence - a.confidence || order.get(a.from.table) - order.get(b.from.table) || a.from.column.localeCompare(b.from.column));
@@ -334,24 +429,20 @@
   const quote = (s) => `"${String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   const ident = (s) => (IDENT.test(s) ? s : quote(s));
 
-  // extraRefs: suggested refs to treat as real (the ones the user has ticked).
-  function suggestGroups(model, extraRefs = [], opts = {}) {
-    const minSize = opts.minSize ?? 2;
-    const grouped = new Set(model.groups.flatMap((g) => g.tables));
-    const tables = model.tables.filter((t) => !grouped.has(t.key));
-    const skipped = model.tables.length - tables.length;
-    if (tables.length < 4) return { groups: [], skipped };
+  // Clusters some tables into groups. pairs: [tableKey, tableKey] for every relationship.
+  // Each group: { tables, reasons, name } (the name before it is made unique).
+  function cluster(model, tables, pairs, minSize) {
+    if (tables.length < 4) return [];
     const index = new Map(tables.map((t, i) => [t.key, i]));
+    const inner = pairs.filter(([a, b]) => a !== b && index.has(a) && index.has(b));
+    // How many tables each one is linked to: a table that half the schema points at
+    // (users, dates, countries) would otherwise pull everything into one group.
+    const nbrs = new Map(tables.map((t) => [t.key, new Set()]));
+    for (const [a, b] of inner) { nbrs.get(a).add(b); nbrs.get(b).add(a); }
     const edges = [];
-    const pairs = [];
-    for (const r of model.refs) pairs.push([r.endpoints[0].table, r.endpoints[1].table]);
-    for (const r of extraRefs) pairs.push([r.from.table, r.to.table]);
-    const refCount = new Map();
-    for (const [a, b] of pairs) {
-      if (a === b || !index.has(a) || !index.has(b)) continue;
-      edges.push([index.get(a), index.get(b), 1]);
-      const k = a < b ? `${a}|${b}` : `${b}|${a}`;
-      refCount.set(k, (refCount.get(k) || 0) + 1);
+    for (const [a, b] of inner) {
+      const w = Math.min(1, 3 / Math.sqrt(nbrs.get(a).size * nbrs.get(b).size));
+      edges.push([index.get(a), index.get(b), w]);
     }
     // Shared name prefixes (auth_users, auth_sessions) pull tables together a little.
     const prefixOf = new Map();
@@ -368,17 +459,16 @@
       const w = 1.5 / (list.length - 1);
       for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) edges.push([index.get(list[i].key), index.get(list[j].key), w]);
     }
-    if (!edges.length) return { groups: [], skipped };
+    if (!edges.length) return [];
 
     const comm = louvain(tables.length, edges);
     const buckets = new Map();
     comm.forEach((c, i) => { if (!buckets.has(c)) buckets.set(c, []); buckets.get(c).push(tables[i]); });
     const communities = [...buckets.values()].filter((ts) => ts.length >= minSize);
-    if (communities.length < 2 && (communities[0] || []).length === tables.length) return { groups: [], skipped };
+    if (communities.length < 2 && (communities[0] || []).length === tables.length) return [];
 
-    const usedNames = new Set(model.groups.map((g) => g.name.toLowerCase()));
-    const groups = [];
-    for (const ts of communities) {
+    const order = new Map(model.tables.map((t, i) => [t.key, i]));
+    return communities.map((ts) => {
       const keys = new Set(ts.map((t) => t.key));
       let inside = 0, outside = 0;
       const degree = new Map(ts.map((t) => [t.key, 0]));
@@ -394,27 +484,99 @@
       const [topPrefix, topCount] = [...counts].sort((a, b) => b[1] - a[1])[0] || [null, 0];
       const reasons = [];
       let name;
-      if (topPrefix && topCount >= Math.max(2, ts.length * 0.6)) {
+      // ...but not a prefix that is also another table's name ("order" for order_lines when orders is elsewhere)
+      const clash = topPrefix && model.tables.some((t) => !keys.has(t.key) && stemKey(tableWords(t.name)) === singular(topPrefix));
+      if (topPrefix && !clash && topCount >= Math.max(2, ts.length * 0.6)) {
         name = topPrefix;
         reasons.push(`${topCount} of ${ts.length} tables start with “${topPrefix}_”`);
       } else {
         const hub = ts.slice().sort((a, b) => degree.get(b.key) - degree.get(a.key) || a.key.localeCompare(b.key))[0];
-        name = hub.name;
+        // without a prefix that says nothing: DIM_CAMPAIGN -> CAMPAIGN
+        const ws = words(hub.name);
+        let drop = 0;
+        while (drop < ws.length - 1 && NOISE_PREFIX.has(ws[drop])) drop++;
+        name = drop ? hub.name.split(/[_\s-]+/).slice(drop).join('_') || hub.name : hub.name;
         if (topCount >= 2) reasons.push(`${topCount} tables start with “${topPrefix}_”`);
       }
       if (inside) reasons.unshift(`${inside} relationship${inside === 1 ? '' : 's'} inside the group, ${outside} to other tables`);
-      name = String(name).replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(\d)/, '_$1') || 'group';
-      let unique = name, n = 2;
-      while (usedNames.has(unique.toLowerCase())) unique = `${name}_${n++}`;
-      usedNames.add(unique.toLowerCase());
-      const order = new Map(model.tables.map((t, i) => [t.key, i]));
-      const sorted = ts.map((t) => t.key).sort((a, b) => order.get(a) - order.get(b));
-      groups.push({ id: sorted.join(','), name: unique, tables: sorted, reasons });
+      return { tables: ts.map((t) => t.key).sort((a, b) => order.get(a) - order.get(b)), reasons, name };
+    });
+  }
+
+  // extraRefs: suggested refs to treat as real (the ones the user has ticked).
+  // Tables that aren't in a TableGroup are clustered into new groups. A TableGroup of
+  // at least opts.splitMin tables (such as one per schema, made by the importer) may be
+  // split: those groups carry `replaces` (the group's name), and taking them moves their
+  // tables out of it (see applyToDbml).
+  function suggestGroups(model, extraRefs = [], opts = {}) {
+    const minSize = opts.minSize ?? 2;
+    const splitMin = opts.splitMin ?? 12;   // smaller groups are easy enough to read as they are
+    const pairs = [];
+    for (const r of model.refs) pairs.push([r.endpoints[0].table, r.endpoints[1].table]);
+    for (const r of extraRefs) pairs.push([r.from.table, r.to.table]);
+    const byKey = new Map(model.tables.map((t) => [t.key, t]));
+    const grouped = new Set(model.groups.flatMap((g) => g.tables));
+    const usedNames = new Set(model.groups.map((g) => g.name.toLowerCase()));
+    const unique = (raw) => {
+      const name = String(raw).replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(\d)/, '_$1') || 'group';
+      let u = name, n = 2;
+      while (usedNames.has(u.toLowerCase())) u = `${name}_${n++}`;
+      usedNames.add(u.toLowerCase());
+      return u;
+    };
+
+    const groups = [];
+    const free = model.tables.filter((t) => !grouped.has(t.key));
+    for (const g of cluster(model, free, pairs, minSize)) groups.push({ id: g.tables.join(','), name: unique(g.name), tables: g.tables, reasons: g.reasons });
+
+    let skipped = 0;
+    for (const existing of model.groups) {
+      const members = [...new Set(existing.tables)].map((k) => byKey.get(k)).filter(Boolean);
+      const parts = members.length >= splitMin ? cluster(model, members, pairs, Math.max(3, minSize)) : [];
+      if (parts.length < 2) { skipped += members.length; continue; }
+      for (const g of parts) {
+        const sub = g.name.toLowerCase().startsWith(existing.name.toLowerCase()) ? g.name : `${existing.name}_${g.name}`;
+        groups.push({
+          id: `${existing.name}:${g.tables.join(',')}`, name: unique(sub), tables: g.tables, replaces: existing.name,
+          reasons: [`part of ${existing.name} (${members.length} tables)`, ...g.reasons],
+        });
+      }
     }
-    groups.sort((a, b) => b.tables.length - a.tables.length || a.name.localeCompare(b.name));
+    groups.sort((a, b) => (a.replaces ? 1 : 0) - (b.replaces ? 1 : 0) || b.tables.length - a.tables.length || a.name.localeCompare(b.name));
     return { groups, skipped };
   }
 
+  // ---------------------------------------------------------------- junctions
+  // Tables that exist to link others many-to-many: order_items(order_id, product_id).
+  // A junction's primary key is made of references to at least two other tables, or it
+  // has no columns besides a surrogate key, the references, and timestamps.
+  // extraRefs: suggested refs to count as real.
+  function junctionTables(model, extraRefs = []) {
+    const out = new Map();   // table key -> { table, links: [table keys], columns: [names] }
+    const outgoing = new Map(model.tables.map((t) => [t.key, new Map()]));   // column -> target table
+    const note = (table, col, target) => { if (table !== target && outgoing.has(table)) outgoing.get(table).set(col, target); };
+    for (const r of model.refs) {
+      const [a, b] = r.endpoints;
+      // the "many" side holds the foreign key; for one-to-one take the left side
+      const [from, to] = r.op === '<' ? [b, a] : [a, b];
+      if (r.op === '<>') continue;
+      from.columns.forEach((c) => note(from.table, c, to.table));
+    }
+    for (const r of extraRefs) note(r.from.table, r.from.column, r.to.table);
+    for (const t of model.tables) {
+      const fks = outgoing.get(t.key);
+      const targets = [...new Set(fks.values())];
+      if (targets.length < 2) continue;
+      const pks = t.columns.filter((c) => c.pk);
+      const compositeOfRefs = pks.length >= 2 && pks.every((c) => fks.has(c.name)) && new Set(pks.map((c) => fks.get(c.name))).size >= 2;
+      const others = t.columns.filter((c) => !fks.has(c.name) && !(c.pk && pks.length === 1) && typeFamily(c.type) !== 'time');
+      const bare = targets.length === 2 && fks.size === 2 && others.length === 0;
+      if (!compositeOfRefs && !bare) continue;
+      const cols = compositeOfRefs ? pks.map((c) => c.name) : [...fks.keys()];
+      out.set(t.key, { table: t.key, links: [...new Set(cols.map((c) => fks.get(c)))], columns: cols });
+    }
+    return [...out.values()];
+  }
   // ------------------------------------------------------------------- DBML
   function tableRef(model, key) {
     const t = model.tables.find((x) => x.key === key);
@@ -423,6 +585,7 @@
     return [...(t.schema && t.schema !== 'public' ? t.schema.split('.') : []), t.name].map(ident).join('.');
   }
 
+  // The text to append for the accepted suggestions.
   function toDbml(model, refs = [], groups = [], opts = {}) {
     if (!refs.length && !groups.length) return '';
     const out = [];
@@ -440,5 +603,35 @@
     return out.join('\n') + '\n';
   }
 
-  return { suggestRefs, suggestGroups, toDbml, louvain, words, singular, typeFamily };
+  // Tables that accepted groups take out of existing TableGroups: [{ group, tables, emptied }].
+  function moves(model, groups = []) {
+    const out = [];
+    for (const existing of model.groups) {
+      const taken = new Set(groups.filter((g) => g.replaces === existing.name).flatMap((g) => g.tables));
+      if (!taken.size) continue;
+      const left = existing.tables.filter((k) => !taken.has(k));
+      out.push({ group: existing.name, tables: [...taken], emptied: !left.length });
+    }
+    return out;
+  }
+
+  // The whole new DBML: src with the tables of split groups taken out of their old
+  // TableGroup (and a group that ends up empty removed), and toDbml(...) appended.
+  function applyToDbml(src, model, refs = [], groups = [], opts = {}) {
+    const lines = String(src).split('\n');
+    const drop = new Set();   // 1-based line numbers
+    for (const m of moves(model, groups)) {
+      const existing = model.groups.find((g) => g.name === m.group);
+      if (m.emptied && existing.endLine) {
+        for (let l = existing.line; l <= existing.endLine; l++) drop.add(l);
+      } else {
+        existing.tables.forEach((k, i) => { if (m.tables.includes(k)) drop.add(existing.entryLines[i]); });
+      }
+    }
+    const kept = lines.filter((_, i) => !drop.has(i + 1)).join('\n').replace(/\s+$/, '');
+    const add = toDbml(model, refs, groups, opts);
+    return add ? `${kept}\n\n${add}` : `${kept}\n`;
+  }
+
+  return { suggestRefs, suggestGroups, junctionTables, toDbml, applyToDbml, moves, louvain, words, singular, typeFamily };
 });
